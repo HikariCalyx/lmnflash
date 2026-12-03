@@ -561,7 +561,8 @@ pub enum UnlockFailure {
     Other(String),
 }
 
-/// Sends the Motorola unlock command `fastboot oem unlock <key>` and returns
+/// Sends the Motorola unlock command (`fastboot oem unlock <key>`, or the`r
+/// `custom_os_unlock` sequence on newer devices) and returns
 /// any INFO/OKAY text the bootloader reported.
 ///
 /// The reply is classified so the UI can guide the user: a developer-option
@@ -589,8 +590,69 @@ pub fn unlock_bootloader(serial: &str, key: &str) -> Result<String, UnlockFailur
         .map(|lines| parse_getvar_all(&lines))
         .and_then(|variables| detect_platform(&variables));
 
-    let command = format!("unlock {}", key.trim());
-    match device.oem_info_with_fail_details(&command) {
+    unlock_with_fallback(
+        |command| device.oem_info_with_fail_details(command),
+        key.trim(),
+        platform,
+    )
+}
+
+/// Runs the unlock procedure through `run`, which sends one `fastboot oem
+/// <command>` and returns its INFO/OKAY lines or the failure text.
+///
+/// Newer devices refuse `oem unlock <key>` with "This product is eligible for
+/// custom_os_unlock: please use that command instead." and need:
+///
+/// ```text
+/// fastboot oem custom_os_unlock <key>
+/// fastboot oem custom_os_lock_agree_to_limited_liability_clause
+/// fastboot oem custom_os_unlock <key>
+/// ```
+///
+/// That sequence is tried first. The reply to its first command is only used
+/// when it is a definite blocker (developer toggle off, wrong key, already
+/// unlocked), because eligible devices are expected to answer it with a
+/// notice rather than an unlock. If the clause command is rejected, the
+/// device does not support `custom_os_unlock` and the classic `oem unlock
+/// <key>` is sent instead. Once the clause was accepted, the reply to the final
+/// command is the result, so a declined prompt is not retried the old way.
+fn unlock_with_fallback<F>(
+    run: F,
+    key: &str,
+    platform: Option<crate::firmware::Platform>,
+) -> Result<String, UnlockFailure>
+where
+    F: Fn(&str) -> Result<Vec<String>, String>,
+{
+    let custom = format!("custom_os_unlock {key}");
+
+    match run(&custom) {
+        Ok(lines) => {
+            if let Err(
+                failure @ (UnlockFailure::OemUnlockingDisabled
+                | UnlockFailure::WrongKey
+                | UnlockFailure::AlreadyUnlocked),
+            ) = unlock_reply(lines.join("\n"), platform)
+            {
+                return Err(failure);
+            }
+        }
+        Err(message) => match classify_unlock_failure(&message) {
+            failure @ (UnlockFailure::OemUnlockingDisabled
+            | UnlockFailure::WrongKey
+            | UnlockFailure::AlreadyUnlocked) => return Err(failure),
+            _ => {}
+        },
+    }
+
+    if run("custom_os_lock_agree_to_limited_liability_clause").is_ok() {
+        return match run(&custom) {
+            Ok(lines) => unlock_reply(lines.join("\n"), platform),
+            Err(message) => Err(classify_unlock_failure(&message)),
+        };
+    }
+
+    match run(&format!("unlock {key}")) {
         Ok(lines) => unlock_reply(lines.join("\n"), platform),
         Err(message) => Err(classify_unlock_failure(&message)),
     }
@@ -1393,6 +1455,90 @@ mod tests {
         );
     }
 
+    /// A scripted bootloader: `replies` maps a command to its answer, and
+    /// every command sent is recorded.
+    fn scripted(
+        replies: Vec<(&'static str, Result<Vec<String>, String>)>,
+    ) -> (
+        impl Fn(&str) -> Result<Vec<String>, String>,
+        std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    ) {
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = sent.clone();
+        let replies = std::cell::RefCell::new(replies);
+        let run = move |command: &str| {
+            log.borrow_mut().push(command.to_string());
+            let mut replies = replies.borrow_mut();
+            let at = replies
+                .iter()
+                .position(|(c, _)| command.starts_with(c))
+                .unwrap_or_else(|| panic!("unexpected command {command}"));
+            replies.remove(at).1
+        };
+        (run, sent)
+    }
+
+    #[test]
+    fn custom_os_unlock_runs_the_three_step_sequence() {
+        let (run, sent) = scripted(vec![
+            ("custom_os_unlock", Err("FAILED (remote: 'agree first')".into())),
+            ("custom_os_lock_agree", Ok(vec![])),
+            ("custom_os_unlock", Ok(vec!["Bootloader unlock success".into()])),
+        ]);
+        assert_eq!(
+            unlock_with_fallback(run, "KEY", None),
+            Ok("Bootloader unlock success".to_string())
+        );
+        assert_eq!(
+            *sent.borrow(),
+            [
+                "custom_os_unlock KEY",
+                "custom_os_lock_agree_to_limited_liability_clause",
+                "custom_os_unlock KEY",
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_classic_unlock_when_custom_os_is_unsupported() {
+        let (run, sent) = scripted(vec![
+            ("custom_os_unlock", Err("unknown command".into())),
+            ("custom_os_lock_agree", Err("unknown command".into())),
+            ("unlock KEY", Ok(vec!["Bootloader unlock success".into()])),
+        ]);
+        assert_eq!(
+            unlock_with_fallback(run, "KEY", None),
+            Ok("Bootloader unlock success".to_string())
+        );
+        assert_eq!(sent.borrow().last().unwrap(), "unlock KEY");
+    }
+
+    #[test]
+    fn declined_custom_os_unlock_is_not_retried_the_old_way() {
+        let (run, sent) = scripted(vec![
+            ("custom_os_unlock", Err(String::new())),
+            ("custom_os_lock_agree", Ok(vec![])),
+            ("custom_os_unlock", Err(String::new())),
+        ]);
+        assert_eq!(
+            unlock_with_fallback(run, "KEY", None),
+            Err(UnlockFailure::Cancelled)
+        );
+        assert_eq!(sent.borrow().len(), 3);
+    }
+
+    #[test]
+    fn custom_os_unlock_stops_on_a_definite_blocker() {
+        let (run, sent) = scripted(vec![(
+            "custom_os_unlock",
+            Err("FAILED | Check 'OEM unlocking' in Android Settings > Developer".into()),
+        )]);
+        assert_eq!(
+            unlock_with_fallback(run, "KEY", None),
+            Err(UnlockFailure::OemUnlockingDisabled)
+        );
+        assert_eq!(sent.borrow().len(), 1);
+    }
     #[test]
     fn classifies_oem_unlock_disabled_failure() {
         let message =
